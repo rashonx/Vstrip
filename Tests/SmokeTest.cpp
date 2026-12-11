@@ -2,6 +2,7 @@
 #include "../Source/PluginProcessor.h"
 #include "../Source/ChordExtractor.h"
 #include "../Source/PresetFile.h"
+#include "../Source/PluginEditor.h"
 #include <thread>
 #include <set>
 
@@ -20,7 +21,7 @@ namespace
         std::printf ("%s %s %s\n", ok ? "  ok  " : "  FAIL", what.toRawUTF8(), detail.toRawUTF8());
         if (! ok) ++failures;
     }
-    void set (SoulKeysProcessor& p, const char* id, float v)
+    void set (SoulKeysProcessor& p, const juce::String& id, float v)
     {
         auto* param = p.apvts.getParameter (id);
         param->setValueNotifyingHost (param->convertTo0to1 (v));
@@ -391,6 +392,32 @@ int main()
         set (k, "split", 1.0f);
         set (k, "splitPoint", 60.0f);
         check (! k.isPassingKey (60) && k.isPassingKey (72) && ! k.isPassingKey (36) && k.isPassingKey (48), "split zones each get chords + passing octaves");
+    }
+
+    // 14c. Next-chord suggestions show in every zone, even when the zones use different keys/scales
+    {
+        SoulKeysProcessor k;
+        k.prepareToPlay (48000.0, 512);
+        set (k, "split", 1.0f);
+        set (k, "splitPoint", 60.0f);
+        set (k, "suggest", 1.0f);
+        set (k, SoulKeysProcessor::pid (0, "chordSet"), (float) SoulKeysProcessor::scaleSlot);
+        set (k, SoulKeysProcessor::pid (1, "chordSet"), (float) SoulKeysProcessor::scaleSlot);
+        set (k, SoulKeysProcessor::pid (1, "key"), 3.0f);    // zone B in Eb
+        set (k, SoulKeysProcessor::pid (1, "scale"), 1.0f);  // ...and a different scale
+        ChordMapView mapA (k, 0), mapB (k, 1);
+        bool finite = true;
+        play (k, 36 + 7, 0.3f, finite);  // a zone A chord (main octave, G key)
+        mapA.refresh(); mapB.refresh();
+        auto count = [] (const std::array<bool, 12>& a) { return (int) std::count (a.begin(), a.end(), true); };
+        check (count (mapA.getSuggested()) > 0, "zone A suggests after a zone A chord");
+        check (count (mapB.getSuggested()) > 0, "zone B suggests after a zone A chord in a different key and scale");
+        play (k, 60 + 2, 0.3f, finite);  // now a zone B chord
+        mapA.refresh(); mapB.refresh();
+        check (count (mapA.getSuggested()) > 0 && count (mapB.getSuggested()) > 0, "both zones suggest after a zone B chord");
+        set (k, "suggest", 0.0f);
+        mapA.refresh(); mapB.refresh();
+        check (count (mapA.getSuggested()) == 0 && count (mapB.getSuggested()) == 0, "suggestions switch off in every zone");
     }
 
     // 14b. Silence when nothing plays (no tape hiss leaking from an unused zone)

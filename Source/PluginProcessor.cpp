@@ -455,6 +455,7 @@ void SoulKeysProcessor::handleKeyOn (int key, float velocity, int samplePos)
     const int slot = key % 12 + (isPassingKey (key) ? 12 : 0);
     keySlot[(size_t) key] = slot;
     lastKeyPc[zone] = slot;
+    lastZone = zone;
     keyHeld[zone][slot] = true;
 }
 

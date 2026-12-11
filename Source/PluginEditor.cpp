@@ -107,14 +107,25 @@ void ChordMapView::refresh()
     passingLabel = "PASSING CHORDS  " + juce::MidiMessage::getMidiNoteName (start + 12, true, true, 4) + " - " + juce::MidiMessage::getMidiNoteName (start + 23, true, true, 4)
                    + "  (lead into the same key below)";
 
-    // Next-chord suggestions: the 3 best-scoring main-octave keys after the last chord
+    // Next-chord suggestions: the 3 best-scoring main-octave keys in THIS zone after the most
+    // recent chord played in ANY zone - so zone B suggests after a zone A chord even when the
+    // two zones use different keys or scales (scoring is by root movement and shared notes).
     suggested.fill (false);
     suggestionText.clear();
-    if (last >= 0 && processor.apvts.getRawParameterValue ("suggest")->load() > 0.5f)
+    int srcZone = zone;
+    if (processor.splitOn())
     {
+        const int lz = processor.lastZone.load();
+        if (lz >= 0 && lz < SoulKeysProcessor::numZones && processor.lastKeyPc[lz].load() >= 0)
+            srcZone = lz;
+    }
+    const int srcSlot = processor.lastKeyPc[srcZone].load();
+    if (srcSlot >= 0 && processor.apvts.getRawParameterValue ("suggest")->load() > 0.5f)
+    {
+        const auto lastChord = processor.chordForKey (srcSlot % 12, srcZone, srcSlot >= 12);
         std::array<Chord, 12> options;
         for (int pc = 0; pc < 12; ++pc) options[(size_t) pc] = processor.chordForKey (pc, zone);
-        const auto scores = Suggest::score (processor.chordForKey (last % 12, zone, last >= 12), options);
+        const auto scores = Suggest::score (lastChord, options);
         std::array<int, 12> order;
         std::iota (order.begin(), order.end(), 0);
         std::sort (order.begin(), order.end(), [&] (int a, int b) { return scores[(size_t) a] > scores[(size_t) b]; });
@@ -126,7 +137,10 @@ void ChordMapView::refresh()
             suggested[(size_t) k] = true;
             tips.add (names[(size_t) k] + " (" + ChordQ::noteName (k) + ")");
         }
-        if (! tips.isEmpty()) suggestionText = "Try next: " + tips.joinIntoString (",  ");
+        if (! tips.isEmpty())
+            suggestionText = (srcZone != zone ? "After zone " + juce::String (srcZone == 0 ? "A" : "B") + "'s " + lastChord.name + ", try: "
+                                              : juce::String ("Try next: "))
+                             + tips.joinIntoString (",  ");
     }
     repaint();
 }
@@ -164,8 +178,15 @@ void ChordMapView::paint (juce::Graphics& g)
     {
         g.setColour (s.text.withAlpha (0.6f));
         g.setFont (juce::FontOptions (12.0f));
-        g.drawFittedText ("Left octave: the chords.\nRight octave: passing chords. Each one leads into the chord on the same key in the left octave.",
-                          now.reduced (12.0f).withTrimmedTop (24.0f).toNearestInt(), juce::Justification::topLeft, 5);
+        if (suggestionText.isNotEmpty())
+        {
+            g.setColour (suggestColour);
+            g.setFont (juce::FontOptions (12.0f, juce::Font::bold));
+            g.drawFittedText (suggestionText, now.reduced (12.0f).withTrimmedTop (24.0f).toNearestInt(), juce::Justification::topLeft, 5);
+        }
+        else
+            g.drawFittedText ("Left octave: the chords.\nRight octave: passing chords. Each one leads into the chord on the same key in the left octave.",
+                              now.reduced (12.0f).withTrimmedTop (24.0f).toNearestInt(), juce::Justification::topLeft, 5);
     }
 
     auto keysArea = b.reduced (10.0f, 6.0f);

@@ -29,7 +29,8 @@ int main (int argc, char** argv)
         for (int b = 0; b < 60; ++b)
         {
             juce::MidiBuffer midi;
-            if (b == 2) { midi.addEvent (juce::MidiMessage::noteOn (1, 50, 0.8f), 0); midi.addEvent (juce::MidiMessage::noteOn (1, 69, 0.8f), 0); }
+            if (b == 2) midi.addEvent (juce::MidiMessage::noteOn (1, 50, 0.8f), 0);
+            if (b == 12) midi.addEvent (juce::MidiMessage::noteOn (1, 69, 0.8f), 0);  // zone B last: both zones suggest after it
             proc.processBlock (buf, midi);
             juce::Thread::sleep (10);
         }

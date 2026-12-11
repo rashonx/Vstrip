@@ -95,6 +95,8 @@ public:
     // Key slot = pitch class, plus 12 for the passing octave (0..23)
     std::atomic<int> lastKeyPc[numZones] { -1, -1 };
     std::atomic<bool> keyHeld[numZones][24] {};
+    // Zone of the most recent chord (either zone), so both zones can suggest a next chord
+    std::atomic<int> lastZone { -1 };
 
 private:
     struct Pending { double time; int note; float velocity; int sourceKey; int zone; };

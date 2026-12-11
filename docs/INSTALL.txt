@@ -95,11 +95,21 @@ VOICING
 SUGGEST NEXT CHORD
 - After each chord, the 3 keys most likely to sound good next glow on the chord map, and are listed
   under "Now playing" as "Try next".
+- In Split Mode BOTH zones suggest after every chord you play, whichever zone it came from - even
+  when the zones are in different keys or scales. Play a zone A chord and zone B's keys glow too
+  ("After zone A's Cmaj9, try: ...").
 
 UNDO / REDO and COMPARE
 - UNDO / REDO step back and forward through your changes.
 - COMPARE 1 / 2 holds two complete setups. Switch between them to compare; COPY copies the current
   setup into the other slot.
+
+New in v1.6.0
+-------------
+NEXT-CHORD SUGGESTIONS IN EVERY ZONE
+- In Split Mode, after a chord in either zone, both zones light up their best next chords - even if
+  zone A and zone B use different keys or scales. Suggestions use the root movement and shared
+  notes, so they work across scales.
 
 New in v1.5.0
 -------------
