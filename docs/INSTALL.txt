@@ -104,6 +104,29 @@ UNDO / REDO and COMPARE
 - COMPARE 1 / 2 holds two complete setups. Switch between them to compare; COPY copies the current
   setup into the other slot.
 
+New in v1.7.0
+-------------
+RECORDER
+- METRONOME: clicks while recording and playing back, beat 1 accented. Set its volume next to it.
+- COUNT-IN: one bar of clicks after you press REC, then recording starts on bar 1.
+- PLAY: hear the take through Soul Keys' own sound. Press again (or STOP) to stop.
+- QUANTIZE: Off, 1/4, 1/8, 1/8 triplet, 1/16, 1/16 triplet or 1/32. Each chord moves as one, so the
+  strum stays. STRENGTH 100 % = exactly on the grid, lower keeps some of your feel.
+  SWING delays every second grid step (100 % = full triplet swing).
+  Quantize is applied to PLAY, DRAG MIDI and SAVE MIDI - your raw take is kept, so change it any time.
+- SYNC TO DAW: the metronome, count-in and quantize grid follow your DAW's tempo. Turn it off (or when
+  the DAW sends no tempo) and the TEMPO setting is used. The take keeps the tempo it was recorded at.
+
+SMARTER NEXT-CHORD SUGGESTIONS
+- Ranked: the best suggestion glows brightest and keys carry 1, 2, 3 badges.
+- Progressions: looks at the last few chords, so I-vi leads to ii, ii-V leads to I, and so on.
+- SUGGEST STYLE: Neo-Soul, Gospel, R&B or Jazz.
+- SAFE <-> ADVENTUROUS: from the obvious next chord to surprising ones (chromatic, mediants, tritone).
+- Passing-chord hints: the passing key that leads into a suggested chord is outlined.
+- Smooth voicing: chords your hand can reach with small moves score higher.
+- Learns your habits: chords you often play after a chord get suggested more. FORGET HABITS resets it.
+- Click any chord on the chord map, or a "Try next" chip, to hear it without it counting as played.
+
 New in v1.6.0
 -------------
 NEXT-CHORD SUGGESTIONS IN EVERY ZONE

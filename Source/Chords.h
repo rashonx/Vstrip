@@ -3,6 +3,7 @@
 #include <juce_core/juce_core.h>
 #include <array>
 #include <vector>
+#include <map>
 
 // Chord qualities: the upper-structure intervals (above the root) that make each chord lush.
 namespace ChordQ
@@ -89,7 +90,22 @@ namespace ScaleChords
 // Which keys would sound good after the last chord (higher score = better)
 namespace Suggest
 {
+    enum Style { neoSoul, gospel, rnb, jazz };
+    juce::StringArray styleNames();
+
+    struct Context
+    {
+        std::vector<Chord> history;   // the last few chords played, oldest first (the last one is the chord just played)
+        int style = neoSoul;
+        float adventure = 0.0f;       // 0 = safe, obvious moves .. 1 = surprising (chromatic, mediants, tritone moves)
+        const std::map<juce::String, int>* habits = nullptr;  // chord name -> how often you played it after the last chord
+    };
+
+    std::array<float, 12> score (const Context& context, const std::array<Chord, 12>& options);
     std::array<float, 12> score (const Chord& last, const std::array<Chord, 12>& options);
+
+    // 1 = best, 2 = second, 3 = third, 0 = not suggested
+    std::array<int, 12> rank (const std::array<float, 12>& scores, int howMany = 3, float minScore = 0.5f);
 }
 
 // Moves a whole chord set by some semitones (roots, names and voicings)

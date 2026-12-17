@@ -278,6 +278,7 @@ int main()
         SoulKeysProcessor k;
         k.setRateAndBufferSizeDetails (48000.0, 512);
         k.prepareToPlay (48000.0, 512);
+        set (k, "countIn", 0.0f);
         k.startRecording();
         bool finite = true;
         play (k, 60, 0.5f, finite);
@@ -409,7 +410,7 @@ int main()
         bool finite = true;
         play (k, 36 + 7, 0.3f, finite);  // a zone A chord (main octave, G key)
         mapA.refresh(); mapB.refresh();
-        auto count = [] (const std::array<bool, 12>& a) { return (int) std::count (a.begin(), a.end(), true); };
+        auto count = [] (const std::array<int, 12>& a) { return (int) std::count_if (a.begin(), a.end(), [] (int r) { return r > 0; }); };
         check (count (mapA.getSuggested()) > 0, "zone A suggests after a zone A chord");
         check (count (mapB.getSuggested()) > 0, "zone B suggests after a zone A chord in a different key and scale");
         play (k, 60 + 2, 0.3f, finite);  // now a zone B chord
@@ -464,6 +465,155 @@ int main()
         const auto scores = Suggest::score (Voicing::parseName ("G7"), options);
         const int best = (int) (std::max_element (scores.begin(), scores.end()) - scores.begin());
         check (best == 0, "suggestion after G7 is Cmaj9", options[(size_t) best].name);
+    }
+
+    // 17. Smarter suggestions: progressions, styles, Safe <-> Adventurous, habits, ranking
+    {
+        std::array<Chord, 12> options;
+        const char* names[] { "Cmaj9", "Db9", "Dm9", "Eb13", "Em7", "Fmaj9", "F#m7b5", "G13", "Abmaj7", "Am9", "Bb9", "Bm7b5" };
+        for (int i = 0; i < 12; ++i) options[(size_t) i] = Voicing::parseName (names[i]);
+        auto best = [] (const std::array<float, 12>& sc) { return (int) (std::max_element (sc.begin(), sc.end()) - sc.begin()); };
+
+        Suggest::Context ctx;
+        ctx.history = { Voicing::parseName ("Cmaj9"), Voicing::parseName ("Am9") };   // I - vi ...
+        check (best (Suggest::score (ctx, options)) == 2, "I-vi suggests the ii next", options[(size_t) best (Suggest::score (ctx, options))].name);
+        ctx.history = { Voicing::parseName ("Dm9"), Voicing::parseName ("G13") };     // ii - V ...
+        const auto iiV = Suggest::score (ctx, options);
+        Suggest::Context single; single.history = { Voicing::parseName ("G13") };
+        check (best (iiV) == 0 && iiV[0] - Suggest::score (single, options)[0] > 1.0f, "ii-V pushes hard towards the I", juce::String (iiV[0], 2));
+
+        const auto r = Suggest::rank (iiV);
+        int ranked = 0;
+        for (int v : r) if (v > 0) ++ranked;
+        check (r[0] == 1 && ranked == 3, "suggestions are ranked 1, 2, 3", juce::String (ranked));
+
+        Suggest::Context a; a.history = { Voicing::parseName ("Fmaj9") };
+        Suggest::Context b = a; b.style = Suggest::gospel;
+        Suggest::Context c = a; c.style = Suggest::jazz;
+        check (Suggest::score (a, options) != Suggest::score (b, options) && Suggest::score (b, options) != Suggest::score (c, options), "styles change the suggestions");
+
+        Suggest::Context safe; safe.history = { Voicing::parseName ("G13") };
+        Suggest::Context wild = safe; wild.adventure = 1.0f;
+        check (Suggest::rank (Suggest::score (safe, options)) != Suggest::rank (Suggest::score (wild, options)), "Adventurous changes the picks",
+               options[(size_t) best (Suggest::score (wild, options))].name);
+
+        Suggest::Context learn; learn.history = { Voicing::parseName ("Cmaj9") };
+        const auto before = Suggest::rank (Suggest::score (learn, options));
+        std::map<juce::String, int> habits { { "Abmaj7", 4 } };
+        learn.habits = &habits;
+        const auto after = Suggest::rank (Suggest::score (learn, options));
+        check (before[8] == 0 && after[8] > 0, "chords you keep playing next get suggested", juce::String (after[8]));
+
+        // The processor keeps the history and learns habits from what you play
+        SoulKeysProcessor k;
+        k.prepareToPlay (48000.0, 512);
+        bool finite = true;
+        play (k, 48, 0.2f, finite);   // C
+        play (k, 57, 0.2f, finite);   // A
+        play (k, 48, 0.2f, finite);   // C
+        play (k, 57, 0.2f, finite);   // A
+        k.updateChordHistory();
+        const auto aName = k.chordForKey (9, 0).name, cName = k.chordForKey (0, 0).name;
+        const auto* h = k.habitsAfter (cName);
+        check (k.chordHistory().size() == 3 && h != nullptr && h->count (aName) && h->at (aName) == 2, "learns which chord you play next",
+               juce::String ((int) k.chordHistory().size()));
+        k.forgetHabits();
+        check (k.habitsAfter (cName) == nullptr, "forget habits");
+
+        // Audition: you hear the chord, but it doesn't count as played
+        const auto histBefore = k.chordHistory().size();
+        const int lastBefore = k.lastKeyPc[0].load();
+        k.audition (0, 2);
+        juce::AudioBuffer<float> buf (2, 512);
+        float peak = 0.0f;
+        for (int i = 0; i < 20; ++i) { juce::MidiBuffer m; k.processBlock (buf, m); peak = std::max (peak, buf.getMagnitude (0, 512)); }
+        k.updateChordHistory();
+        check (peak > 0.01f && k.chordHistory().size() == histBefore && k.lastKeyPc[0].load() == lastBefore, "clicking a chord plays it without counting it",
+               juce::String (peak, 3));
+    }
+
+    // 18. Recorder: tempo, count-in, metronome, quantize, playback
+    {
+        auto idle = [] (SoulKeysProcessor& p, double seconds, float& peak)
+        {
+            juce::AudioBuffer<float> buf (2, 512);
+            for (int b = 0; b < (int) (seconds * 48000.0 / 512.0); ++b)
+            {
+                juce::MidiBuffer m;
+                p.processBlock (buf, m);
+                peak = std::max (peak, buf.getMagnitude (0, 512));
+            }
+        };
+        SoulKeysProcessor k;
+        k.setRateAndBufferSizeDetails (48000.0, 512);
+        k.prepareToPlay (48000.0, 512);
+        set (k, "tempo", 120.0f);
+        check (std::abs (k.currentTempo() - 120.0) < 0.01, "no DAW tempo: uses the TEMPO setting", juce::String (k.currentTempo()));
+        set (k, "syncTempo", 0.0f);
+        set (k, "tempo", 100.0f);
+        check (std::abs (k.currentTempo() - 100.0) < 0.01, "sync off: uses the TEMPO setting");
+        set (k, "tempo", 120.0f);
+
+        // Count-in on: 1 bar at 120 = 2 seconds of clicks; chords in it aren't recorded
+        set (k, "countIn", 1.0f);
+        set (k, "metronome", 1.0f);
+        k.startRecording();
+        float clickPeak = 0.0f;
+        idle (k, 0.1, clickPeak);
+        check (k.isCountingIn() && clickPeak > 0.05f, "count-in clicks before recording", juce::String (clickPeak, 3));
+        bool finite = true;
+        play (k, 60, 0.3f, finite);
+        float p2 = 0.0f;
+        idle (k, 1.7, p2);
+        check (k.isRecording(), "recording starts after the count-in");
+        play (k, 62, 0.4f, finite);
+        k.stopRecording();
+        std::vector<SoulKeysProcessor::RecEvent> take;
+        k.drainRecording (take);
+        double firstOn = 1.0e9;
+        for (auto& e : take) if (e.on) firstOn = std::min (firstOn, e.time);
+        check (! take.empty() && firstOn >= 0.0 && firstOn < 0.3 && k.takeTempo() == 120.0, "only chords after the count-in are recorded, from bar 1",
+               juce::String (firstOn, 3) + " s");
+
+        // Metronome off and no count-in: silence while recording nothing
+        set (k, "metronome", 0.0f);
+        set (k, "countIn", 0.0f);
+        float quiet = 0.0f;
+        idle (k, 1.0, quiet);   // let the chord ring out
+        quiet = 0.0f;
+        k.startRecording();
+        idle (k, 0.6, quiet);
+        k.stopRecording();
+        check (quiet < 0.02f && clickPeak > 10.0f * quiet, "metronome off: no clicks", juce::String (quiet, 4));
+
+        // Quantize: a chord 0.13 s in at 120 BPM snaps to the 8th note at 0.25 s; the strum is kept
+        std::vector<TakeEvent> ev { { 0.13, 60, 0.8f, true, 0 }, { 0.15, 64, 0.8f, true, 0 }, { 0.60, 60, 0.0f, false, 0 }, { 0.62, 64, 0.0f, false, 0 } };
+        auto q = Take::quantize (ev, 120.0, 2, 1.0f, 0.0f);
+        check (std::abs (q[0].time - 0.25) < 1e-6 && std::abs (q[1].time - 0.27) < 1e-6 && std::abs (q[2].time - 0.72) < 1e-6,
+               "quantize snaps chords to the grid and keeps the strum and length", juce::String (q[0].time, 3) + " " + juce::String (q[1].time, 3));
+        q = Take::quantize (ev, 120.0, 2, 0.5f, 0.0f);
+        check (std::abs (q[0].time - 0.19) < 1e-6, "quantize strength 50 % moves halfway", juce::String (q[0].time, 3));
+        q = Take::quantize (ev, 120.0, 2, 1.0f, 1.0f);
+        check (std::abs (q[0].time - (0.25 + 0.5 / 3.0 * 0.5)) < 1e-6, "swing delays the off-beat 8ths", juce::String (q[0].time, 3));
+        q = Take::quantize (ev, 120.0, 0, 1.0f, 0.0f);
+        check (std::abs (q[0].time - 0.13) < 1e-9, "quantize off keeps your timing");
+        std::vector<TakeEvent> late { { 4.6, 60, 0.8f, true, 1 }, { 5.0, 60, 0.0f, false, 1 }, { 5.1, 62, 0.8f, true, 1 } };
+        const auto prepared = Take::prepare (late, 120.0, 0, 1.0f, 0.0f);
+        check (std::abs (prepared.front().time - 0.6) < 1e-6 && prepared.size() == 4 && ! prepared.back().on && prepared.back().zone == 1,
+               "takes skip empty bars and close held notes", juce::String (prepared.front().time, 3));
+
+        // Playback through the plugin's sound
+        k.startPlayback (Take::prepare (take, 120.0, 2, 1.0f, 0.0f), 120.0);
+        float playPeak = 0.0f;
+        idle (k, 0.5, playPeak);
+        check (k.isPlaying() && playPeak > 0.01f, "PLAY plays the take", juce::String (playPeak, 3));
+        idle (k, 3.0, playPeak);
+        check (! k.isPlaying(), "playback stops at the end of the take");
+        k.startPlayback (Take::prepare (take, 120.0, 0, 1.0f, 0.0f), 120.0);
+        idle (k, 0.1, playPeak);
+        k.stopPlayback();
+        idle (k, 0.05, playPeak);
+        check (! k.isPlaying(), "STOP stops playback");
     }
 
     std::printf (failures == 0 ? "PASS\n" : "FAIL (%d)\n", failures);

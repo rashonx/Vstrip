@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(RashonSoulKeys VERSION 1.6.0)
+project(RashonSoulKeys VERSION 1.7.0)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -32,6 +32,7 @@ juce_add_binary_data(SoulKeysAssets SOURCES Assets/dodge_city_logo.png)
 
 target_sources(SoulKeys PRIVATE
   Source/Chords.cpp
+  Source/Take.cpp
   Source/ChordExtractor.cpp
   Source/PresetFile.cpp
   Source/SoundEngine.cpp

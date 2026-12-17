@@ -7,7 +7,8 @@ that lead into the chord on the same key below. Includes 50 chord sets, a 7th / 
 
 ![Rashon Soul Keys](docs/screenshot.png)
 
-Version 1.6.0 shows next-chord suggestions in every zone, even when the zones use different keys or scales.
+Version 1.7.0 adds a metronome, count-in, quantize, swing, playback and DAW tempo sync to the recorder, and smarter ranked next-chord suggestions (styles, progressions, Safe <-> Adventurous, learned habits, click to hear).
+Version 1.6.0 showed next-chord suggestions in every zone, even when the zones use different keys or scales.
 Version 1.5.0 added a passing-chords octave for every chord set.
 Version 1.3.0 added MIDI output, voicing styles and top-note control, next-chord suggestions, undo/redo and compare.
 Version 1.2.0 added a MIDI recorder with drag-to-DAW and your own presets (save and import .soulkeys files).

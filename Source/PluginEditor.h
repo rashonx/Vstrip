@@ -24,9 +24,11 @@ public:
     ChordMapView (SoulKeysProcessor& p, int zoneIndex) : processor (p), zone (zoneIndex) {}
     void setSkin (const KeysSkin& s) { skin = &s; repaint(); }
     void setSuggestColour (juce::Colour c) { suggestColour = c; repaint(); }
-    const std::array<bool, 12>& getSuggested() const { return suggested; }
+    const std::array<int, 12>& getSuggested() const { return suggested; }  // 1 = best, 2, 3; 0 = not suggested
     void refresh();
     void paint (juce::Graphics&) override;
+    void mouseDown (const juce::MouseEvent&) override;   // click a chord or a "Try next" chip to hear it
+    void mouseMove (const juce::MouseEvent&) override;
 
 private:
     SoulKeysProcessor& processor;
@@ -35,10 +37,14 @@ private:
     const KeysSkin* skin = &KeysSkin::all().front();
     std::array<juce::String, 24> names, noteText; // 0-11 main octave, 12-23 passing octave
     std::array<bool, 24> held {};
-    std::array<bool, 12> suggested {};
+    std::array<int, 12> suggested {};
     juce::String mainLabel, passingLabel;
-    juce::String suggestionText;
+    juce::String suggestionHeader;
+    std::vector<std::pair<int, juce::String>> tips;           // pitch class, chord name (best first)
+    std::array<juce::Rectangle<float>, 3> tipRects;
+    std::array<juce::Rectangle<float>, 24> keyRects;
     int last = -1;
+    int hitTest (juce::Point<float> p, bool& isTip) const;
 };
 
 // The playable keyboard, tinted to show which keys belong to zone A and zone B.
@@ -47,7 +53,7 @@ class ZoneKeyboard : public juce::MidiKeyboardComponent
 public:
     ZoneKeyboard (juce::MidiKeyboardState& s, SoulKeysProcessor& p) : MidiKeyboardComponent (s, horizontalKeyboard), processor (p) {}
     void setSkin (const KeysSkin& s) { skin = &s; repaint(); }
-    void setSuggestions (const std::array<bool, 12>& zoneA, const std::array<bool, 12>& zoneB, juce::Colour colour)
+    void setSuggestions (const std::array<int, 12>& zoneA, const std::array<int, 12>& zoneB, juce::Colour colour)
     {
         if (suggested[0] == zoneA && suggested[1] == zoneB && colour == suggestColour) return;
         suggested[0] = zoneA; suggested[1] = zoneB; suggestColour = colour;
@@ -60,10 +66,10 @@ protected:
 
 private:
     juce::Colour zoneColour (int note) const;
-    bool isSuggested (int note) const;
+    int suggestRank (int note, bool& passingHint) const;
     SoulKeysProcessor& processor;
     const KeysSkin* skin = &KeysSkin::all().front();
-    std::array<std::array<bool, 12>, 2> suggested {};
+    std::array<std::array<int, 12>, 2> suggested {};
     juce::Colour suggestColour { 0xff3ddc97 };
 };
 
@@ -214,12 +220,29 @@ private:
     std::unique_ptr<CA> topNoteAtt, midiOutAtt;
     std::unique_ptr<BA> suggestAtt;
 
+    // Suggestion style (in the Play panel)
+    juce::Label styleCaption, adventureCaption;
+    juce::ComboBox styleBox;
+    juce::Slider adventureSlider;
+    juce::TextButton forgetButton { "FORGET HABITS" };
+    std::unique_ptr<CA> styleAtt;
+    std::unique_ptr<SA> adventureAtt;
+
     // Recorder
-    juce::TextButton recButton { "REC" }, stopButton { "STOP" }, clearButton { "CLEAR" }, saveMidiButton { "SAVE MIDI..." };
+    juce::TextButton recButton { "REC" }, stopButton { "STOP" }, playButton { "PLAY" }, clearButton { "CLEAR" }, saveMidiButton { "SAVE MIDI..." };
     DragMidiButton dragButton;
-    juce::Label recCaption, takeInfo;
+    juce::Label recCaption, takeInfo, tempoInfo;
+    juce::Label metroCaption, countInCaption, quantizeCaption, strengthCaption, swingCaption, syncCaption, tempoCaption;
+    juce::ToggleButton metroToggle, countInToggle, syncToggle;
+    juce::Slider metroVolSlider, strengthSlider, swingSlider, tempoSlider;
+    juce::ComboBox quantizeBox;
+    std::unique_ptr<BA> metroAtt, countInAtt, syncAtt;
+    std::unique_ptr<SA> metroVolAtt, strengthAtt, swingAtt, tempoAtt;
+    std::unique_ptr<CA> quantizeAtt;
     std::vector<SoulKeysProcessor::RecEvent> take;
     double takeBpm = 120.0;
+    std::vector<SoulKeysProcessor::RecEvent> preparedTake() const;   // quantized / swung with the current settings
+    void setupBar (juce::Slider& s, const char* paramId, std::unique_ptr<SA>& att);
     juce::File lastDragFile;
     double statusUntil = 0.0;
 

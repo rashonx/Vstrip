@@ -535,34 +535,131 @@ ChordSet transposeSet (const ChordSet& set, int semitones)
 
 namespace Suggest
 {
-    std::array<float, 12> score (const Chord& last, const std::array<Chord, 12>& options)
+    juce::StringArray styleNames() { return { "Neo-Soul", "Gospel", "R&B", "Jazz" }; }
+
+    namespace
+    {
+        int rootOf (const Chord& c) { return c.root >= 0 ? c.root : (c.notes.empty() ? -1 : c.notes.front() % 12); }
+        int familyOf (const Chord& c) { return c.quality >= 0 ? (int) ChordQ::info (c.quality).family : -1; }
+
+        // How good each root movement (in semitones up, 0-11) usually sounds in each style
+        const std::array<std::array<float, 12>, 4> motion {{
+            { -5.0f, 0.6f, 1.0f, 0.8f, 0.7f, 3.0f, 0.3f, 1.0f, 0.9f, 1.2f, 1.2f, 0.8f },   // Neo-Soul
+            { -5.0f, 1.0f, 1.2f, 0.6f, 0.8f, 3.2f, 0.9f, 1.6f, 0.6f, 1.3f, 0.7f, 1.1f },   // Gospel: 1-4, 4-#4dim, 5-1
+            { -5.0f, 0.8f, 1.3f, 0.9f, 0.6f, 2.6f, 0.3f, 1.4f, 1.1f, 1.2f, 1.4f, 0.9f },   // R&B
+            { -5.0f, 0.7f, 0.9f, 0.9f, 0.5f, 3.4f, 0.5f, 1.0f, 0.8f, 1.0f, 0.8f, 1.7f } }}; // Jazz: ii-V-I, tritone subs
+
+        // How surprising (but still musical) each root movement is - used by the Adventurous setting
+        const std::array<float, 12> surprise { 0.0f, 1.3f, 0.4f, 1.1f, 0.9f, 0.0f, 1.4f, 0.2f, 1.1f, 0.6f, 0.5f, 1.0f };
+
+        // Chord colours each style leans towards
+        float styleColour (int style, int family)
+        {
+            using namespace ChordQ;
+            switch (style)
+            {
+                case gospel: return family == dominant || family == dim ? 0.3f : 0.0f;
+                case rnb:    return family == minor ? 0.3f : 0.0f;
+                case jazz:   return family == minor || family == dominant || family == halfDim ? 0.25f : 0.0f;
+                default:     return family == major || family == minor ? 0.2f : 0.0f;
+            }
+        }
+    }
+
+    std::array<float, 12> score (const Context& ctx, const std::array<Chord, 12>& options)
     {
         std::array<float, 12> out {};
         out.fill (-100.0f);
+        if (ctx.history.empty())
+            return out;
+        const auto& last = ctx.history.back();
         if (last.root < 0 && last.notes.empty())
             return out;
-        const int lastRoot = last.root >= 0 ? last.root : last.notes.front() % 12;
-        const bool lastDominant = last.quality >= 0 && ChordQ::info (last.quality).family == ChordQ::dominant;
+        const int style = juce::jlimit (0, 3, ctx.style);
+        const float adv = juce::jlimit (0.0f, 1.0f, ctx.adventure);
+        const int lastRoot = rootOf (last);
+        const bool lastDominant = familyOf (last) == ChordQ::dominant;
         std::set<int> lastPcs;
         for (int n : last.notes) lastPcs.insert (n % 12);
 
-        // How good each root movement usually sounds in soul / R&B / gospel
-        static const std::array<float, 12> motion { -5.0f, 0.6f, 1.0f, 0.8f, 0.7f, 3.0f, 0.3f, 1.0f, 0.9f, 1.2f, 1.2f, 0.8f };
+        // The move into the last chord (for spotting progressions like ii-V-I, I-vi-ii-V, IV-iii-vi)
+        int prevMove = -1, prevRoot = -1, prevFamily = -1;
+        if (ctx.history.size() >= 2)
+        {
+            const auto& prev = ctx.history[ctx.history.size() - 2];
+            prevRoot = rootOf (prev);
+            prevFamily = familyOf (prev);
+            if (prevRoot >= 0) prevMove = (lastRoot - prevRoot + 12) % 12;
+        }
+
         for (size_t k = 0; k < 12; ++k)
         {
             const auto& o = options[k];
             if (o.isEmpty() || o.name == last.name)
                 continue;
-            const int root = o.root >= 0 ? o.root : o.notes.front() % 12;
+            const int root = rootOf (o);
             const int step = (root - lastRoot + 12) % 12;
-            float s = motion[(size_t) step];
+            float s = motion[(size_t) style][(size_t) step];
             if (lastDominant && step == 5) s += 1.5f;   // dominant resolving up a fourth
-            if (lastDominant && step == 11) s += 1.2f;  // tritone sub resolving down a half step
+            if (lastDominant && step == 11) s += style == jazz ? 1.6f : 1.2f;  // tritone sub resolving down a half step
+
+            // Progressions: keep a pattern going
+            if (prevMove == 5 && step == 5) s += style == jazz ? 1.5f : 1.0f;                   // round the circle: vi-ii-V-I
+            if (prevMove == 5 && step == 5 && prevFamily == ChordQ::minor && lastDominant) s += 1.5f; // ii-V -> I
+            if (prevMove == 9 && step == 5) s += 1.0f;                                          // I-vi -> ii
+            if (prevMove == 11 && step == 5) s += 1.0f;                                         // IV-iii -> vi
+            if (prevMove == 2 && step == 2) s += 0.8f;                                          // IV-V -> vi
+            if (style == gospel && prevMove == 5 && step == 1) s += 1.0f;                       // I-IV -> #iv dim
+            if (root == prevRoot) s -= 0.3f;                                                    // no ping-pong
+
+            // Shared notes, and how far the fingers have to move (smooth voice leading)
             int common = 0;
+            float travel = 0.0f;
             for (int n : o.notes)
+            {
                 if (lastPcs.count (n % 12)) ++common;
-            s += 0.35f * (float) std::min (common, 4);
+                int best = 6;
+                for (int m : lastPcs) best = std::min (best, std::min ((n - m + 12) % 12, (m - n + 12) % 12));
+                travel += (float) best;
+            }
+            s += 0.25f * (float) std::min (common, 4);
+            if (! o.notes.empty() && ! lastPcs.empty())
+                s += juce::jlimit (-0.5f, 0.75f, 0.5f * (1.5f - travel / (float) o.notes.size()));
+
+            s += styleColour (style, familyOf (o));
+
+            // Your own habits: chords you keep playing after this one
+            if (ctx.habits != nullptr)
+            {
+                const auto it = ctx.habits->find (o.name);
+                if (it != ctx.habits->end()) s += 0.35f * (float) std::min (it->second, 4);
+            }
+
+            // Safe <-> Adventurous
+            s = s * (1.0f - 0.5f * adv) + adv * 2.4f * surprise[(size_t) step];
             out[k] = s;
+        }
+        return out;
+    }
+
+    std::array<float, 12> score (const Chord& last, const std::array<Chord, 12>& options)
+    {
+        Context ctx;
+        ctx.history.push_back (last);
+        return score (ctx, options);
+    }
+
+    std::array<int, 12> rank (const std::array<float, 12>& scores, int howMany, float minScore)
+    {
+        std::array<int, 12> order;
+        std::iota (order.begin(), order.end(), 0);
+        std::stable_sort (order.begin(), order.end(), [&] (int a, int b) { return scores[(size_t) a] > scores[(size_t) b]; });
+        std::array<int, 12> out {};
+        for (int i = 0; i < std::min (howMany, 12); ++i)
+        {
+            const int k = order[(size_t) i];
+            if (scores[(size_t) k] < minScore) break;
+            out[(size_t) k] = i + 1;
         }
         return out;
     }

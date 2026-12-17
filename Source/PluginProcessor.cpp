@@ -74,6 +74,16 @@ juce::AudioProcessorValueTreeState::ParameterLayout SoulKeysProcessor::createLay
     p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "topNote", 1 }, "Top Note", StringArray { "Auto", "Root", "3rd", "5th", "7th", "9th", "11th", "13th" }, 0));
     p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "suggest", 1 }, "Next-Chord Suggestions", true));
     p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "midiOut", 1 }, "MIDI Output", StringArray { "Off", "Sound + MIDI", "MIDI only" }, 0));
+    p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "suggestStyle", 1 }, "Suggestion Style", Suggest::styleNames(), 0));
+    addFloat ("adventure", "Suggestion Adventure", { 0.0f, 1.0f }, 0.2f, pct);
+    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "metronome", 1 }, "Metronome", true));
+    addFloat ("metroVol", "Metronome Volume", { 0.0f, 1.0f }, 0.6f, pct);
+    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "countIn", 1 }, "Count-In", true));
+    p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "quantize", 1 }, "Quantize", Take::gridNames(), 0));
+    addFloat ("quantStrength", "Quantize Strength", { 0.0f, 1.0f }, 1.0f, pct);
+    addFloat ("swing", "Swing", { 0.0f, 1.0f }, 0.0f, pct);
+    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "syncTempo", 1 }, "Sync To DAW Tempo", true));
+    addFloat ("tempo", "Tempo", { 40.0f, 240.0f, 1.0f }, 90.0f, [] (float v, int) { return String (roundToInt (v)) + " BPM"; });
     return { p.begin(), p.end() };
 }
 
@@ -431,7 +441,7 @@ Chord SoulKeysProcessor::chordForKey (int pitchClass, int zone, bool passing) co
     return resolveSlot (((pitchClass % 12) + 12) % 12, passing, zone, nullptr, true);
 }
 
-void SoulKeysProcessor::handleKeyOn (int key, float velocity, int samplePos)
+void SoulKeysProcessor::handleKeyOn (int key, float velocity, int samplePos, bool audition)
 {
     handleKeyOff (key, samplePos); // a key pressed again restarts its chord
     const int zone = zoneOf (key);
@@ -452,7 +462,13 @@ void SoulKeysProcessor::handleKeyOn (int key, float velocity, int samplePos)
         const float v = juce::jlimit (0.05f, 1.0f, velocity * (1.0f + human * 0.3f * (rng.nextFloat() - 0.5f)));
         pending.push_back ({ blockStart + samplePos + (double) i * strum + jitter, notes[i], v, key, zone });
     }
+    if (audition)
+        return;
     const int slot = key % 12 + (isPassingKey (key) ? 12 : 0);
+    {
+        const auto scope = playedFifo.write (1);
+        if (scope.blockSize1 > 0) playedBuffer[(size_t) scope.startIndex1] = zone * 32 + slot;
+    }
     keySlot[(size_t) key] = slot;
     lastKeyPc[zone] = slot;
     lastZone = zone;
@@ -494,13 +510,135 @@ void SoulKeysProcessor::emitDue (int numSamples)
 
 void SoulKeysProcessor::startRecording()
 {
+    stopPlayback();
+    recState = 0;
     recFifo.reset();
-    recording = true;
+    recStartRequest = true;
 }
 
 void SoulKeysProcessor::stopRecording()
 {
-    recording = false;
+    recStartRequest = false;
+    recState = 0;
+    countInLeft = 0;
+}
+
+double SoulKeysProcessor::currentTempo() const
+{
+    if (param ("syncTempo") > 0.5f && hostBpmKnown.load() && bpm.load() > 0.0)
+        return bpm.load();
+    return juce::jlimit (40.0, 240.0, (double) param ("tempo"));
+}
+
+void SoulKeysProcessor::startPlayback (std::vector<RecEvent> events, double tempo)
+{
+    {
+        const juce::SpinLock::ScopedLockType sl (playLock);
+        playIncoming = std::move (events);
+        playIncomingBpm = tempo > 0.0 ? tempo : 120.0;
+    }
+    stopRequest = false;
+    playRequest = true;
+}
+
+void SoulKeysProcessor::stopPlayback()
+{
+    playRequest = false;
+    if (playing.load()) stopRequest = true;
+}
+
+void SoulKeysProcessor::audition (int zone, int slot)
+{
+    zone = juce::jlimit (0, numZones - 1, zone);
+    if (zone == 1 && ! splitOn()) return;
+    int key = mainOctaveStart (zone) + (slot % 12) + (slot >= 12 ? 12 : 0);
+    while (key > 127) key -= 24;
+    while (key < 0) key += 24;
+    auditionRequest = key;
+}
+
+void SoulKeysProcessor::updateChordHistory()
+{
+    const auto scope = playedFifo.read (playedFifo.getNumReady());
+    auto add = [this] (int v)
+    {
+        Played p;
+        p.zone = juce::jlimit (0, numZones - 1, v / 32);
+        p.slot = v % 32;
+        p.chord = chordForKey (p.slot % 12, p.zone, p.slot >= 12);
+        if (p.chord.isEmpty()) return;
+        if (! history.empty())
+        {
+            if (history.back().chord.name == p.chord.name && history.back().zone == p.zone) return; // the same chord again
+            ++habits[history.back().chord.name][p.chord.name];
+        }
+        history.push_back (p);
+        if (history.size() > 3) history.erase (history.begin());
+    };
+    for (int i = 0; i < scope.blockSize1; ++i) add (playedBuffer[(size_t) (scope.startIndex1 + i)]);
+    for (int i = 0; i < scope.blockSize2; ++i) add (playedBuffer[(size_t) (scope.startIndex2 + i)]);
+}
+
+const std::map<juce::String, int>* SoulKeysProcessor::habitsAfter (const juce::String& chordName) const
+{
+    const auto it = habits.find (chordName);
+    return it == habits.end() ? nullptr : &it->second;
+}
+
+void SoulKeysProcessor::playbackOff (int samplePos)
+{
+    for (int zi = 0; zi < numZones; ++zi)
+        for (int n = 0; n < 128; ++n)
+            for (; playHeld[(size_t) zi][(size_t) n] > 0; --playHeld[(size_t) zi][(size_t) n])
+                zones[(size_t) zi].midi.addEvent (juce::MidiMessage::noteOff (1, n), samplePos);
+}
+
+void SoulKeysProcessor::renderClicks (juce::AudioBuffer<float>& buffer, int n)
+{
+    const double sr = getSampleRate() > 0.0 ? getSampleRate() : 44100.0;
+    const int state = recState.load();
+    const bool metronome = param ("metronome") > 0.5f;
+    const bool countIn = state == 1;
+    double origin = 0.0, tempo = 120.0;
+    bool active = false;
+    if (state >= 1 && (metronome || countIn)) { origin = recordStart; tempo = recBpm.load(); active = true; }
+    else if (playing.load() && metronome)     { origin = playStart;   tempo = playBpm;       active = true; }
+
+    const float vol = 0.5f * param ("metroVol");
+    const double beatLen = 60.0 / tempo * sr;
+    // Clicks that start in this block (positions in samples), plus one still ringing from the last block
+    std::array<std::pair<int, bool>, 8> starts {};
+    int numStarts = 0;
+    if (active)
+    {
+        long long k = (long long) std::ceil ((blockStart - origin) / beatLen);
+        for (double t = origin + (double) k * beatLen; t < blockStart + n && numStarts < (int) starts.size(); t += beatLen, ++k)
+            if (k >= -4)
+                starts[(size_t) numStarts++] = { juce::jlimit (0, n - 1, (int) (t - blockStart)), ((k % 4) + 4) % 4 == 0 };
+        if (state == 1)
+            countInLeft = (int) juce::jlimit (0.0, 4.0, std::ceil ((recordStart - (blockStart + n)) / beatLen));
+    }
+    if (numStarts == 0 && clickLeft <= 0) return;
+    const int length = (int) (0.04 * sr);
+    int next = 0;
+    for (int i = 0; i < n; ++i)
+    {
+        if (next < numStarts && starts[(size_t) next].first == i)
+        {
+            clickAccent = starts[(size_t) next].second;
+            clickLeft = length;
+            clickPos = 0;
+            ++next;
+        }
+        if (clickLeft <= 0) continue;
+        const double tc = clickPos / sr;
+        const double freq = clickAccent ? 1760.0 : 1320.0;
+        const float v = (clickAccent ? vol : vol * 0.7f) * (float) (std::sin (juce::MathConstants<double>::twoPi * freq * tc) * std::exp (-tc * 90.0));
+        for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+            buffer.addSample (ch, i, v);
+        ++clickPos;
+        --clickLeft;
+    }
 }
 
 void SoulKeysProcessor::drainRecording (std::vector<RecEvent>& into)
@@ -512,10 +650,16 @@ void SoulKeysProcessor::drainRecording (std::vector<RecEvent>& into)
 
 void SoulKeysProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
+    bool known = false;
     if (auto* head = getPlayHead())
         if (auto pos = head->getPosition())
             if (auto b = pos->getBpm())
+            {
                 bpm = *b;
+                known = true;
+            }
+    hostBpmKnown = known;
+    const double sampleRate = getSampleRate() > 0.0 ? getSampleRate() : 44100.0;
     juce::ScopedNoDenormals noDenormals;
     const int n = buffer.getNumSamples();
     buffer.clear();
@@ -554,21 +698,114 @@ void SoulKeysProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         else
             for (auto& z : zones) z.midi.addEvent (m, meta.samplePosition); // pedal etc. goes to both zones
     }
+    // Audition: a chord heard from the chord map, held for a moment
+    if (const int req = auditionRequest.exchange (-1); req >= 0)
+    {
+        if (auditionKey >= 0) handleKeyOff (auditionKey, 0);
+        handleKeyOn (req, 0.7f, 0, true);
+        auditionKey = req;
+        auditionLeft = 0.9 * sampleRate;
+    }
+    else if (auditionKey >= 0 && (auditionLeft -= n) <= 0.0)
+    {
+        handleKeyOff (auditionKey, 0);
+        auditionKey = -1;
+    }
+
     emitDue (n);
 
-    // Capture the notes that actually play (whole chords) for the recorder
-    if (recording.load())
+    // REC pressed: lock the tempo and start (after one bar of clicks with Count-in on)
+    if (recStartRequest.exchange (false))
     {
-        const double sr = getSampleRate() > 0.0 ? getSampleRate() : 44100.0;
-        for (auto& z : zones)
-            for (const auto meta : z.midi)
+        const double tempo = currentTempo();
+        recBpm = tempo;
+        const double beatLen = 60.0 / tempo * sampleRate;
+        if (param ("countIn") > 0.5f)
+        {
+            recordStart = blockStart + 4.0 * beatLen;
+            countInLeft = 4;
+            recState = 1;
+        }
+        else
+        {
+            recordStart = blockStart;
+            countInLeft = 0;
+            recState = 2;
+        }
+    }
+    if (recState.load() == 1 && blockStart + n > recordStart)
+    {
+        recState = 2;
+        countInLeft = 0;
+    }
+
+    // Capture the notes that actually play (whole chords) for the recorder, timed from bar 1 beat 1.
+    // Chords struck just before the downbeat (up to a quarter beat early) still count.
+    if (recState.load() >= 1)
+    {
+        const double early = -0.25 * 60.0 / recBpm.load();
+        for (int zi = 0; zi < numZones; ++zi)
+            for (const auto meta : zones[(size_t) zi].midi)
             {
                 const auto m = meta.getMessage();
                 if (! m.isNoteOnOrOff()) continue;
+                const double t = (blockStart + meta.samplePosition - recordStart) / sampleRate;
+                if (t < early) continue;
                 const auto scope = recFifo.write (1);
                 if (scope.blockSize1 > 0)
-                    recBuffer[(size_t) scope.startIndex1] = { (blockStart + meta.samplePosition) / sr, m.getNoteNumber(), m.getFloatVelocity(), m.isNoteOn() };
+                    recBuffer[(size_t) scope.startIndex1] = { t, m.getNoteNumber(), m.getFloatVelocity(), m.isNoteOn(), zi };
             }
+    }
+
+    // Playback of a take
+    if (playRequest.load())
+    {
+        const juce::SpinLock::ScopedTryLockType sl (playLock);
+        if (sl.isLocked())
+        {
+            playbackOff (0);
+            playEvents.swap (playIncoming);
+            playIndex = 0;
+            playStart = blockStart;
+            playBpm = playIncomingBpm;
+            playPos = 0.0;
+            playing = true;
+            playRequest = false;
+        }
+    }
+    if (stopRequest.exchange (false))
+    {
+        playbackOff (0);
+        playing = false;
+    }
+    if (playing.load())
+    {
+        const double end = blockStart + n;
+        for (; playIndex < playEvents.size(); ++playIndex)
+        {
+            const auto& e = playEvents[playIndex];
+            const double t = playStart + e.time * sampleRate;
+            if (t >= end) break;
+            const int pos = juce::jlimit (0, n - 1, (int) (t - blockStart));
+            const int zi = juce::jlimit (0, numZones - 1, e.zone);
+            const auto note = (size_t) juce::jlimit (0, 127, e.note);
+            if (e.on)
+            {
+                zones[(size_t) zi].midi.addEvent (juce::MidiMessage::noteOn (1, (int) note, juce::jlimit (0.05f, 1.0f, e.velocity)), pos);
+                ++playHeld[(size_t) zi][note];
+            }
+            else if (playHeld[(size_t) zi][note] > 0)
+            {
+                zones[(size_t) zi].midi.addEvent (juce::MidiMessage::noteOff (1, (int) note), pos);
+                --playHeld[(size_t) zi][note];
+            }
+        }
+        playPos = (end - playStart) / sampleRate;
+        if (playIndex >= playEvents.size())
+        {
+            playbackOff (n - 1);
+            playing = false;
+        }
     }
 
     // MIDI output: the chords go out as MIDI (zone A on channel 1, zone B on channel 2)
@@ -607,6 +844,7 @@ void SoulKeysProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
             buffer.addFrom (ch, 0, view, ch, 0, n);
     }
+    renderClicks (buffer, n);
     midi.swapWith (midiOut);
     blockStart += n;
 }

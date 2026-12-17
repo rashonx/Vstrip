@@ -7,7 +7,7 @@
 
 namespace
 {
-    constexpr int W = 1160, H = 960;
+    constexpr int W = 1160, H = 1064;
 
     juce::Colour contrast (juce::Colour c) { return c.getPerceivedBrightness() > 0.55f ? juce::Colour (0xff111111) : juce::Colours::white; }
 }
@@ -89,6 +89,47 @@ void KeysLookAndFeel::drawButtonBackground (juce::Graphics& g, juce::Button& b, 
 //==============================================================================
 // Chord map
 
+namespace
+{
+    // A small numbered circle in the top corner of a suggested key: 1 = best
+    void drawRankBadge (juce::Graphics& g, juce::Rectangle<float> key, int rank)
+    {
+        const float d = 14.0f;
+        auto c = juce::Rectangle<float> (key.getRight() - d - 3.0f, key.getY() + 3.0f, d, d);
+        g.setColour (juce::Colours::black.withAlpha (0.55f));
+        g.fillEllipse (c);
+        g.setColour (juce::Colours::white);
+        g.setFont (juce::FontOptions (9.5f, juce::Font::bold));
+        g.drawText (juce::String (rank), c, juce::Justification::centred);
+    }
+}
+
+int ChordMapView::hitTest (juce::Point<float> p, bool& isTip) const
+{
+    isTip = false;
+    for (size_t i = 0; i < tipRects.size() && i < tips.size(); ++i)
+        if (tipRects[i].contains (p)) { isTip = true; return tips[i].first; }
+    for (int octave = 0; octave < 2; ++octave)   // black keys sit on top of the white ones
+        for (int pc : ChordPresets::blackPcs)
+            if (keyRects[(size_t) (octave * 12 + pc)].contains (p)) return octave * 12 + pc;
+    for (int slot = 0; slot < 24; ++slot)
+        if (keyRects[(size_t) slot].contains (p)) return slot;
+    return -1;
+}
+
+void ChordMapView::mouseDown (const juce::MouseEvent& e)
+{
+    bool isTip = false;
+    const int slot = hitTest (e.position, isTip);
+    if (slot >= 0) processor.audition (zone, slot);
+}
+
+void ChordMapView::mouseMove (const juce::MouseEvent& e)
+{
+    bool isTip = false;
+    setMouseCursor (hitTest (e.position, isTip) >= 0 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+}
+
 void ChordMapView::refresh()
 {
     for (int slot = 0; slot < 24; ++slot)
@@ -107,40 +148,37 @@ void ChordMapView::refresh()
     passingLabel = "PASSING CHORDS  " + juce::MidiMessage::getMidiNoteName (start + 12, true, true, 4) + " - " + juce::MidiMessage::getMidiNoteName (start + 23, true, true, 4)
                    + "  (lead into the same key below)";
 
-    // Next-chord suggestions: the 3 best-scoring main-octave keys in THIS zone after the most
-    // recent chord played in ANY zone - so zone B suggests after a zone A chord even when the
-    // two zones use different keys or scales (scoring is by root movement and shared notes).
-    suggested.fill (false);
-    suggestionText.clear();
-    int srcZone = zone;
-    if (processor.splitOn())
+    // Next-chord suggestions: the 3 best main-octave keys in THIS zone after the most recent chord played in
+    // ANY zone (even when the zones use different keys or scales). Uses the last few chords to spot
+    // progressions, the chosen style, the Safe <-> Adventurous setting and what you usually play next.
+    processor.updateChordHistory();
+    suggested.fill (0);
+    tips.clear();
+    suggestionHeader.clear();
+    const auto& hist = processor.chordHistory();
+    const bool on = processor.apvts.getRawParameterValue ("suggest")->load() > 0.5f;
+    if (on && ! hist.empty() && (zone == 0 || processor.splitOn()))
     {
-        const int lz = processor.lastZone.load();
-        if (lz >= 0 && lz < SoulKeysProcessor::numZones && processor.lastKeyPc[lz].load() >= 0)
-            srcZone = lz;
-    }
-    const int srcSlot = processor.lastKeyPc[srcZone].load();
-    if (srcSlot >= 0 && processor.apvts.getRawParameterValue ("suggest")->load() > 0.5f)
-    {
-        const auto lastChord = processor.chordForKey (srcSlot % 12, srcZone, srcSlot >= 12);
-        std::array<Chord, 12> options;
-        for (int pc = 0; pc < 12; ++pc) options[(size_t) pc] = processor.chordForKey (pc, zone);
-        const auto scores = Suggest::score (lastChord, options);
-        std::array<int, 12> order;
-        std::iota (order.begin(), order.end(), 0);
-        std::sort (order.begin(), order.end(), [&] (int a, int b) { return scores[(size_t) a] > scores[(size_t) b]; });
-        juce::StringArray tips;
-        for (int i = 0; i < 3; ++i)
+        Suggest::Context ctx;
+        for (auto& h : hist)
+            if (processor.splitOn() || h.zone == zone) ctx.history.push_back (h.chord);
+        if (! ctx.history.empty())
         {
-            const int k = order[(size_t) i];
-            if (scores[(size_t) k] < 0.5f) break;
-            suggested[(size_t) k] = true;
-            tips.add (names[(size_t) k] + " (" + ChordQ::noteName (k) + ")");
+            ctx.style = juce::roundToInt (processor.apvts.getRawParameterValue ("suggestStyle")->load());
+            ctx.adventure = processor.apvts.getRawParameterValue ("adventure")->load();
+            ctx.habits = processor.habitsAfter (ctx.history.back().name);
+            std::array<Chord, 12> options;
+            for (int pc = 0; pc < 12; ++pc) options[(size_t) pc] = processor.chordForKey (pc, zone);
+            suggested = Suggest::rank (Suggest::score (ctx, options));
+            for (int r = 1; r <= 3; ++r)
+                for (int pc = 0; pc < 12; ++pc)
+                    if (suggested[(size_t) pc] == r) tips.push_back ({ pc, names[(size_t) pc] });
+            const int srcZone = hist.back().zone;
+            if (! tips.empty())
+                suggestionHeader = srcZone != zone && processor.splitOn()
+                                       ? "After zone " + juce::String (srcZone == 0 ? "A" : "B") + "'s " + hist.back().chord.name + ", try:"
+                                       : juce::String ("Try next (click to hear):");
         }
-        if (! tips.isEmpty())
-            suggestionText = (srcZone != zone ? "After zone " + juce::String (srcZone == 0 ? "A" : "B") + "'s " + lastChord.name + ", try: "
-                                              : juce::String ("Try next: "))
-                             + tips.joinIntoString (",  ");
     }
     repaint();
 }
@@ -159,34 +197,49 @@ void ChordMapView::paint (juce::Graphics& g)
     g.setColour (s.dim);
     g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
     g.drawText ("NOW PLAYING", now.reduced (12.0f, 8.0f).removeFromTop (14.0f), juce::Justification::centredLeft);
+    auto inner = now.reduced (12.0f, 0.0f);
     if (last >= 0)
     {
         g.setColour (zoneColour);
-        g.setFont (juce::FontOptions (28.0f, juce::Font::bold));
-        g.drawFittedText (names[(size_t) last], now.reduced (12.0f).withTrimmedTop (22.0f).withHeight (50.0f).toNearestInt(), juce::Justification::centredLeft, 1);
+        g.setFont (juce::FontOptions (24.0f, juce::Font::bold));
+        g.drawFittedText (names[(size_t) last], inner.withTrimmedTop (20.0f).withHeight (30.0f).toNearestInt(), juce::Justification::centredLeft, 1);
         g.setColour (s.text);
         g.setFont (juce::FontOptions (11.0f));
-        g.drawFittedText ((last >= 12 ? "Passing  " : "") + noteText[(size_t) last], now.reduced (12.0f).withTrimmedTop (64.0f).withHeight (16.0f).toNearestInt(), juce::Justification::topLeft, 1);
-        if (suggestionText.isNotEmpty())
-        {
-            g.setColour (suggestColour);
-            g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
-            g.drawFittedText (suggestionText, now.reduced (12.0f).withTrimmedTop (82.0f).toNearestInt(), juce::Justification::topLeft, 2);
-        }
+        g.drawFittedText ((last >= 12 ? "Passing  " : "") + noteText[(size_t) last], inner.withTrimmedTop (50.0f).withHeight (14.0f).toNearestInt(), juce::Justification::centredLeft, 1);
+    }
+    else if (tips.empty())
+    {
+        g.setColour (s.text.withAlpha (0.6f));
+        g.setFont (juce::FontOptions (12.0f));
+        g.drawFittedText ("Left octave: the chords.\nRight octave: passing chords. Each one leads into the chord on the same key in the left octave.",
+                          inner.withTrimmedTop (24.0f).withTrimmedBottom (6.0f).toNearestInt(), juce::Justification::topLeft, 5);
     }
     else
     {
         g.setColour (s.text.withAlpha (0.6f));
-        g.setFont (juce::FontOptions (12.0f));
-        if (suggestionText.isNotEmpty())
+        g.setFont (juce::FontOptions (11.5f));
+        g.drawFittedText ("Nothing played in this zone yet.", inner.withTrimmedTop (22.0f).withHeight (40.0f).toNearestInt(), juce::Justification::centredLeft, 2);
+    }
+    for (auto& r : tipRects) r = {};
+    if (! tips.empty())
+    {
+        g.setColour (suggestColour);
+        g.setFont (juce::FontOptions (10.5f, juce::Font::bold));
+        g.drawFittedText (suggestionHeader, inner.withTrimmedTop (66.0f).withHeight (13.0f).toNearestInt(), juce::Justification::centredLeft, 1, 0.8f);
+        const float chipW = (inner.getWidth() - 8.0f) / 3.0f;
+        for (size_t i = 0; i < tips.size() && i < 3; ++i)
         {
+            auto chip = juce::Rectangle<float> (inner.getX() + (float) i * (chipW + 4.0f), now.getY() + 82.0f, chipW, 22.0f);
+            tipRects[i] = chip;
+            // Ranked: the best is solid, 2nd and 3rd are fainter
+            g.setColour (i == 0 ? suggestColour : suggestColour.withAlpha (i == 1 ? 0.35f : 0.18f));
+            g.fillRoundedRectangle (chip, 5.0f);
             g.setColour (suggestColour);
-            g.setFont (juce::FontOptions (12.0f, juce::Font::bold));
-            g.drawFittedText (suggestionText, now.reduced (12.0f).withTrimmedTop (24.0f).toNearestInt(), juce::Justification::topLeft, 5);
+            g.drawRoundedRectangle (chip.reduced (0.5f), 5.0f, 1.0f);
+            g.setColour (i == 0 ? contrast (suggestColour) : s.text);
+            g.setFont (juce::FontOptions (10.5f, juce::Font::bold));
+            g.drawFittedText (juce::String ((int) i + 1) + "  " + tips[i].second, chip.reduced (3.0f, 0.0f).toNearestInt(), juce::Justification::centred, 1, 0.7f);
         }
-        else
-            g.drawFittedText ("Left octave: the chords.\nRight octave: passing chords. Each one leads into the chord on the same key in the left octave.",
-                              now.reduced (12.0f).withTrimmedTop (24.0f).toNearestInt(), juce::Justification::topLeft, 5);
     }
 
     auto keysArea = b.reduced (10.0f, 6.0f);
@@ -217,20 +270,30 @@ void ChordMapView::paint (juce::Graphics& g)
             const bool on = held[(size_t) slot];
             g.setGradientFill (juce::ColourGradient (on ? zoneColour.brighter (0.4f) : s.whiteTop, 0.0f, r.getY(), on ? zoneColour : s.whiteBottom, 0.0f, r.getBottom(), false));
             g.fillRoundedRectangle (r, 5.0f);
-            const bool suggestedKey = ! passing && suggested[(size_t) pc] && ! on;
+            keyRects[(size_t) slot] = r;
+            const int rank = on ? 0 : suggested[(size_t) pc];
+            const bool suggestedKey = ! passing && rank > 0;
+            const float glow = rank == 1 ? 1.0f : rank == 2 ? 0.6f : 0.35f;   // ranked: brightest = best
             if (suggestedKey)
             {
-                g.setGradientFill (juce::ColourGradient (s.whiteTop, 0.0f, r.getY(), suggestColour, 0.0f, r.getBottom(), false));
+                g.setGradientFill (juce::ColourGradient (s.whiteTop, 0.0f, r.getY(), s.whiteTop.interpolatedWith (suggestColour, glow), 0.0f, r.getBottom(), false));
                 g.fillRoundedRectangle (r, 5.0f);
-                g.setColour (suggestColour);
-                g.drawRoundedRectangle (r.reduced (1.5f), 5.0f, 3.0f);
+                g.setColour (suggestColour.withAlpha (0.4f + 0.6f * glow));
+                g.drawRoundedRectangle (r.reduced (1.5f), 5.0f, rank == 1 ? 3.0f : 2.0f);
+                drawRankBadge (g, r, rank);
+            }
+            else if (passing && rank > 0)
+            {
+                // Passing-chord hint: this key leads into a suggested chord
+                g.setColour (suggestColour.withAlpha (0.55f));
+                g.drawRoundedRectangle (r.reduced (1.5f), 5.0f, 1.5f);
             }
             if (passing && ! on)
             {
                 g.setColour (tint);
                 g.fillRect (r.withHeight (3.0f).withY (r.getBottom() - 3.0f).reduced (4.0f, 0.0f));
             }
-            g.setColour (on ? contrast (zoneColour) : suggestedKey ? contrast (suggestColour.interpolatedWith (s.whiteTop, 0.4f)) : s.whiteText);
+            g.setColour (on ? contrast (zoneColour) : suggestedKey ? contrast (s.whiteTop.interpolatedWith (suggestColour, glow * 0.7f)) : s.whiteText);
             g.setFont (juce::FontOptions (11.5f, juce::Font::bold));
             g.drawFittedText (names[(size_t) slot], r.reduced (3.0f).withTrimmedTop (r.getHeight() * 0.56f).withTrimmedBottom (12.0f).toNearestInt(), juce::Justification::centredTop, 2, 0.8f);
             g.setColour (s.whiteText.withAlpha (0.5f));
@@ -247,15 +310,25 @@ void ChordMapView::paint (juce::Graphics& g)
             const bool on = held[(size_t) slot];
             g.setGradientFill (juce::ColourGradient (on ? zoneColour.brighter (0.3f) : s.blackTop, 0.0f, r.getY(), on ? zoneColour : s.blackBottom, 0.0f, r.getBottom(), false));
             g.fillRoundedRectangle (r, 4.0f);
-            const bool suggestedKey = ! passing && suggested[(size_t) pc] && ! on;
+            keyRects[(size_t) slot] = r;
+            const int rank = on ? 0 : suggested[(size_t) pc];
+            const bool suggestedKey = ! passing && rank > 0;
+            const float glow = rank == 1 ? 1.0f : rank == 2 ? 0.6f : 0.35f;
             if (suggestedKey)
             {
-                g.setGradientFill (juce::ColourGradient (suggestColour.darker (0.5f), 0.0f, r.getY(), suggestColour, 0.0f, r.getBottom(), false));
+                const auto c = s.blackBottom.interpolatedWith (suggestColour, glow);
+                g.setGradientFill (juce::ColourGradient (c.darker (0.5f), 0.0f, r.getY(), c, 0.0f, r.getBottom(), false));
                 g.fillRoundedRectangle (r, 4.0f);
-                g.setColour (suggestColour.brighter (0.3f));
+                g.setColour (suggestColour.brighter (0.3f).withAlpha (0.4f + 0.6f * glow));
                 g.drawRoundedRectangle (r.reduced (1.5f), 4.0f, 2.0f);
+                drawRankBadge (g, r, rank);
             }
-            g.setColour (on ? contrast (zoneColour) : suggestedKey ? contrast (suggestColour) : s.blackText);
+            else if (passing && rank > 0)
+            {
+                g.setColour (suggestColour.withAlpha (0.6f));
+                g.drawRoundedRectangle (r.reduced (1.5f), 4.0f, 1.5f);
+            }
+            g.setColour (on ? contrast (zoneColour) : suggestedKey ? contrast (s.blackBottom.interpolatedWith (suggestColour, glow)) : s.blackText);
             g.setFont (juce::FontOptions (9.5f, juce::Font::bold));
             g.drawFittedText (names[(size_t) slot], r.reduced (2.0f).withTrimmedTop (r.getHeight() * 0.3f).toNearestInt(), juce::Justification::centredTop, 3, 0.75f);
         }
@@ -265,10 +338,12 @@ void ChordMapView::paint (juce::Graphics& g)
 //==============================================================================
 // Keyboard with zone colours
 
-bool ZoneKeyboard::isSuggested (int note) const
+int ZoneKeyboard::suggestRank (int note, bool& passingHint) const
 {
     const int zone = processor.zoneOf (note);
-    return ! processor.isPassingKey (note) && suggested[(size_t) zone][(size_t) (note % 12)];
+    const int rank = suggested[(size_t) zone][(size_t) (note % 12)];
+    passingHint = processor.isPassingKey (note) && rank > 0;
+    return passingHint ? 0 : rank;
 }
 
 juce::Colour ZoneKeyboard::zoneColour (int note) const
@@ -290,10 +365,19 @@ void ZoneKeyboard::drawWhiteNote (int note, juce::Graphics& g, juce::Rectangle<f
         g.setColour (zc.withAlpha (0.35f));
         g.fillRect (area.withHeight (6.0f));
     }
-    if (isSuggested (note) && ! isDown)
+    bool hint = false;
+    if (const int rank = suggestRank (note, hint); rank > 0 && ! isDown)
     {
-        g.setColour (suggestColour.withAlpha (0.75f));
+        g.setColour (suggestColour.withAlpha (rank == 1 ? 0.85f : rank == 2 ? 0.5f : 0.28f));
         g.fillRect (area.withTrimmedTop (area.getHeight() * 0.45f));
+        g.setColour (juce::Colour (0xff111111));
+        g.setFont (juce::FontOptions (10.0f, juce::Font::bold));
+        g.drawText (juce::String (rank), area.withTrimmedTop (area.getHeight() * 0.45f).removeFromTop (16.0f), juce::Justification::centred);
+    }
+    else if (hint && ! isDown)
+    {
+        g.setColour (suggestColour.withAlpha (0.25f));
+        g.fillRect (area.withTrimmedTop (area.getHeight() * 0.75f));
     }
     if (isDown || isOver)
     {
@@ -325,10 +409,16 @@ void ZoneKeyboard::drawBlackNote (int note, juce::Graphics& g, juce::Rectangle<f
         g.setColour (zc.withAlpha (0.6f));
         g.fillRect (area.withHeight (4.0f));
     }
-    if (isSuggested (note) && ! isDown)
+    bool hint = false;
+    if (const int rank = suggestRank (note, hint); rank > 0 && ! isDown)
     {
-        g.setColour (suggestColour);
+        g.setColour (suggestColour.withAlpha (rank == 1 ? 1.0f : rank == 2 ? 0.6f : 0.35f));
         g.fillRect (area.withTrimmedTop (area.getHeight() * 0.35f).reduced (1.0f, 0.0f));
+    }
+    else if (hint && ! isDown)
+    {
+        g.setColour (suggestColour.withAlpha (0.3f));
+        g.fillRect (area.withTrimmedTop (area.getHeight() * 0.75f).reduced (1.0f, 0.0f));
     }
     g.setColour (juce::Colours::white.withAlpha (0.12f));
     g.fillRect (area.reduced (area.getWidth() * 0.15f, 0.0f).withHeight (area.getHeight() * 0.85f).withTrimmedTop (2.0f).withWidth (2.0f));
@@ -520,26 +610,53 @@ SoulKeysView::SoulKeysView (SoulKeysProcessor& p)
     midiHint.setText ("Zone A sends on MIDI channel 1, zone B on channel 2. Route this plugin's MIDI out to another instrument.", juce::dontSendNotification);
     addAndMakeVisible (midiHint);
 
+    // Suggestion style, Safe <-> Adventurous, forget habits
+    caption (styleCaption, "SUGGEST STYLE");
+    styleBox.addItemList (Suggest::styleNames(), 1);
+    styleBox.setTooltip ("Which chord moves the suggestions favour");
+    addAndMakeVisible (styleBox);
+    styleAtt = std::make_unique<CA> (processor.apvts, "suggestStyle", styleBox);
+    caption (adventureCaption, "SAFE  <->  ADVENTUROUS");
+    setupBar (adventureSlider, "adventure", adventureAtt);
+    adventureSlider.setTooltip ("Safe: the obvious next chords. Adventurous: surprising moves (chromatic, mediants, tritone).");
+    forgetButton.setTooltip ("Suggestions learn which chords you like to play next. This forgets them.");
+    forgetButton.onClick = [this] { processor.forgetHabits(); showStatus ("Forgot your chord habits. Suggestions start fresh."); };
+    addAndMakeVisible (forgetButton);
+
     // Recorder
     recCaption.setText ("RECORD WHAT YOU PLAY", juce::dontSendNotification);
     recCaption.setFont (juce::FontOptions (11.0f));
-    addAndMakeVisible (recCaption);
     takeInfo.setFont (juce::FontOptions (11.5f));
+    tempoInfo.setFont (juce::FontOptions (11.5f));
+    tempoInfo.setJustificationType (juce::Justification::centredRight);
     addAndMakeVisible (takeInfo);
+    addAndMakeVisible (tempoInfo);
     recButton.getProperties().set ("zoneB", true); // shows in the zone B (second) colour while recording
     recButton.onClick = [this]
     {
-        if (processor.isRecording()) { processor.stopRecording(); finishTake(); }
+        if (processor.isRecording() || processor.isCountingIn()) { processor.stopRecording(); finishTake(); }
         else
         {
             take.clear();
-            takeBpm = processor.hostBpm();
             processor.startRecording();
-            showStatus ("Recording... play some chords, then press STOP.");
+            showStatus (processor.apvts.getRawParameterValue ("countIn")->load() > 0.5f ? "Count-in: 1 bar of clicks, then recording starts."
+                                                                                      : "Recording... play some chords, then press STOP.");
         }
     };
-    stopButton.onClick = [this] { if (processor.isRecording()) { processor.stopRecording(); finishTake(); } };
-    clearButton.onClick = [this] { processor.stopRecording(); take.clear(); showStatus ("Take cleared."); };
+    stopButton.onClick = [this]
+    {
+        if (processor.isRecording() || processor.isCountingIn()) { processor.stopRecording(); finishTake(); }
+        processor.stopPlayback();
+    };
+    playButton.onClick = [this]
+    {
+        if (processor.isPlaying()) { processor.stopPlayback(); return; }
+        if (processor.isRecording() || processor.isCountingIn()) { processor.stopRecording(); finishTake(); }
+        if (take.empty()) { showStatus ("Record something first."); return; }
+        processor.startPlayback (preparedTake(), takeBpm);
+        showStatus ("Playing the take" + juce::String (juce::roundToInt (processor.apvts.getRawParameterValue ("quantize")->load()) > 0 ? " (quantized)" : "") + ".");
+    };
+    clearButton.onClick = [this] { processor.stopRecording(); processor.stopPlayback(); take.clear(); showStatus ("Take cleared."); };
     dragButton.makeFile = [this] { return takeFileForDrag(); };
     dragButton.setTooltip ("Drag this onto a MIDI track or the piano roll in your DAW");
     dragButton.onClick = [this] { showStatus (take.empty() ? "Record something first." : "Hold the mouse on DRAG MIDI and drag it onto a MIDI track."); };
@@ -558,8 +675,34 @@ SoulKeysView::SoulKeysView (SoulKeysProcessor& p)
                                   showStatus ("Saved " + f.withFileExtension ("mid").getFileName());
                               });
     };
-    for (auto* b : std::initializer_list<juce::Component*> { &recButton, &stopButton, &clearButton, &dragButton, &saveMidiButton })
+    for (auto* b : std::initializer_list<juce::Component*> { &recButton, &stopButton, &playButton, &clearButton, &dragButton, &saveMidiButton })
         addAndMakeVisible (b);
+
+    caption (metroCaption, "METRONOME  +  VOLUME");
+    caption (countInCaption, "COUNT-IN");
+    caption (quantizeCaption, "QUANTIZE");
+    caption (strengthCaption, "STRENGTH");
+    caption (swingCaption, "SWING");
+    caption (syncCaption, "SYNC TO DAW");
+    caption (tempoCaption, "TEMPO");
+    for (auto* t : { &metroToggle, &countInToggle, &syncToggle })
+        addAndMakeVisible (t);
+    metroAtt = std::make_unique<BA> (processor.apvts, "metronome", metroToggle);
+    countInAtt = std::make_unique<BA> (processor.apvts, "countIn", countInToggle);
+    syncAtt = std::make_unique<BA> (processor.apvts, "syncTempo", syncToggle);
+    metroToggle.setTooltip ("Click while recording and playing back (beat 1 is accented)");
+    countInToggle.setTooltip ("One bar of clicks before recording starts");
+    syncToggle.setTooltip ("Follow your DAW's tempo. Off, or when the DAW sends no tempo, the TEMPO setting is used.");
+    setupBar (metroVolSlider, "metroVol", metroVolAtt);
+    setupBar (strengthSlider, "quantStrength", strengthAtt);
+    setupBar (swingSlider, "swing", swingAtt);
+    setupBar (tempoSlider, "tempo", tempoAtt);
+    strengthSlider.setTooltip ("100 % = exactly on the grid. Lower keeps some of your timing.");
+    swingSlider.setTooltip ("Delays every second grid step. 100 % = full triplet swing.");
+    quantizeBox.addItemList (Take::gridNames(), 1);
+    quantizeBox.setTooltip ("Snap your chords to the beat (heard on PLAY, written to DRAG MIDI and SAVE MIDI). The raw take is kept, so you can change it any time.");
+    addAndMakeVisible (quantizeBox);
+    quantizeAtt = std::make_unique<CA> (processor.apvts, "quantize", quantizeBox);
 
     keyboard.setAvailableRange (36, 96);
     keyboard.setLowestVisibleKey (36);
@@ -727,6 +870,7 @@ void SoulKeysView::askToSavePreset (int z)
 void SoulKeysView::finishTake()
 {
     processor.drainRecording (take);
+    takeBpm = processor.takeTempo();
     showStatus (take.empty() ? "Nothing was recorded." : "Take ready: " + takeSummary() + ". Drag DRAG MIDI onto a MIDI track, or SAVE MIDI.");
 }
 
@@ -742,29 +886,39 @@ juce::String SoulKeysView::takeSummary() const
            + " at " + juce::String (juce::roundToInt (takeBpm)) + " BPM";
 }
 
+void SoulKeysView::setupBar (juce::Slider& sl, const char* paramId, std::unique_ptr<SA>& att)
+{
+    sl.setSliderStyle (juce::Slider::LinearBar);
+    sl.setTextBoxStyle (juce::Slider::TextBoxLeft, false, 60, 20);
+    addAndMakeVisible (sl);
+    att = std::make_unique<SA> (processor.apvts, paramId, sl);
+    if (auto* p = processor.apvts.getParameter (paramId))
+        sl.textFromValueFunction = [p] (double v) { return p->getText (p->convertTo0to1 ((float) v), 32); };
+    sl.updateText();
+}
+
+std::vector<SoulKeysProcessor::RecEvent> SoulKeysView::preparedTake() const
+{
+    const auto get = [this] (const char* id) { return processor.apvts.getRawParameterValue (id)->load(); };
+    return Take::prepare (take, takeBpm, juce::roundToInt (get ("quantize")), get ("quantStrength"), get ("swing"));
+}
+
 juce::File SoulKeysView::writeTake (const juce::File& file) const
 {
     if (take.empty()) return {};
-    auto events = take;
-    std::stable_sort (events.begin(), events.end(), [] (auto& a, auto& b) { return a.time < b.time; });
-    double start = 0.0;
-    for (auto& e : events) if (e.on) { start = e.time; break; } // the take starts at the first note
+    const auto events = preparedTake();
+    if (events.empty()) return {};
     const int ppq = 960;
     const double ticksPerSecond = takeBpm / 60.0 * ppq;
     juce::MidiMessageSequence seq;
     seq.addEvent (juce::MidiMessage::tempoMetaEvent ((int) std::lround (60000000.0 / takeBpm)), 0.0);
+    seq.addEvent (juce::MidiMessage::timeSignatureMetaEvent (4, 4), 0.0);
     seq.addEvent (juce::MidiMessage::textMetaEvent (3, "Rashon Soul Keys take"), 0.0);
-    std::array<int, 128> open {};
-    double end = 0.0;
     for (auto& e : events)
     {
-        const double t = std::max (0.0, (e.time - start) * ticksPerSecond);
-        end = std::max (end, t);
-        if (e.on) { seq.addEvent (juce::MidiMessage::noteOn (1, e.note, juce::jlimit (0.05f, 1.0f, e.velocity)), t); ++open[(size_t) e.note]; }
-        else if (open[(size_t) e.note] > 0) { seq.addEvent (juce::MidiMessage::noteOff (1, e.note), t); --open[(size_t) e.note]; }
+        const double t = std::max (0.0, e.time * ticksPerSecond);
+        seq.addEvent (e.on ? juce::MidiMessage::noteOn (1, e.note, juce::jlimit (0.05f, 1.0f, e.velocity)) : juce::MidiMessage::noteOff (1, e.note), t);
     }
-    for (int n = 0; n < 128; ++n) // close anything still held when recording stopped
-        while (open[(size_t) n]-- > 0) seq.addEvent (juce::MidiMessage::noteOff (1, n), end + ppq / 4);
     seq.updateMatchedPairs();
     juce::MidiFile mf;
     mf.setTicksPerQuarterNote (ppq);
@@ -777,7 +931,7 @@ juce::File SoulKeysView::writeTake (const juce::File& file) const
 
 juce::File SoulKeysView::takeFileForDrag()
 {
-    if (processor.isRecording()) { processor.stopRecording(); finishTake(); }
+    if (processor.isRecording() || processor.isCountingIn()) { processor.stopRecording(); finishTake(); }
     if (take.empty()) { showStatus ("Record something first."); return {}; }
     lastDragFile = juce::File::getSpecialLocation (juce::File::tempDirectory)
                        .getChildFile ("Soul Keys take " + juce::Time::getCurrentTime().formatted ("%H-%M-%S") + ".mid");
@@ -861,8 +1015,17 @@ void SoulKeysView::applySkinColours()
         r.octValue.setColour (juce::Label::textColourId, s.text);
     }
     keyboard.setSkin (s);
-    for (auto* l : { &sizeCaption, &skinCaption, &splitCaption, &splitAtCaption, &strumLabel, &bassLabel, &leadingLabel, &chordModeLabel, &recCaption, &takeInfo, &compareCaption, &voicingCaption, &topNoteCaption, &suggestCaption, &midiOutCaption, &midiHint })
+    for (auto* l : { &sizeCaption, &skinCaption, &splitCaption, &splitAtCaption, &strumLabel, &bassLabel, &leadingLabel, &chordModeLabel, &recCaption, &takeInfo, &compareCaption, &voicingCaption, &topNoteCaption, &suggestCaption, &midiOutCaption, &midiHint, &styleCaption, &adventureCaption, &metroCaption, &countInCaption,
+                     &quantizeCaption, &strengthCaption, &swingCaption, &syncCaption, &tempoCaption, &tempoInfo })
         l->setColour (juce::Label::textColourId, s.dim);
+    for (auto* sl : { &adventureSlider, &metroVolSlider, &strengthSlider, &swingSlider, &tempoSlider })
+    {
+        sl->setColour (juce::Slider::trackColourId, s.accent.withAlpha (0.75f));
+        sl->setColour (juce::Slider::backgroundColourId, s.track);
+        sl->setColour (juce::Slider::textBoxTextColourId, s.text);
+        sl->setColour (juce::Slider::textBoxOutlineColourId, s.panelEdge);
+    }
+    playButton.setColour (juce::TextButton::textColourOnId, contrast (s.accent));
     splitHint.setColour (juce::Label::textColourId, s.dim);
     status.setColour (juce::Label::textColourId, s.dim);
     for (auto* list : { &soundKnobs, &playKnobs })
@@ -946,15 +1109,29 @@ void SoulKeysView::timerCallback()
     for (int i = 0; i < voicingButtons.size(); ++i)
         voicingButtons[i]->setToggleState (i == voicing, juce::dontSendNotification);
 
-    if (processor.isRecording())
+    if (processor.isCountingIn())
+        takeInfo.setText ("Count-in...  " + juce::String (juce::jmax (1, processor.countInBeatsLeft())), juce::dontSendNotification);
+    else if (processor.isRecording())
     {
         processor.drainRecording (take);
+        takeBpm = processor.takeTempo();
         takeInfo.setText ("Recording...  " + takeSummary(), juce::dontSendNotification);
     }
+    else if (processor.isPlaying())
+        takeInfo.setText ("Playing...  " + juce::String (processor.playbackPosition(), 1) + " s   (" + takeSummary() + ")", juce::dontSendNotification);
     else
-        takeInfo.setText (take.empty() ? "Press REC, play, then STOP. Drag the take into your DAW." : "Take: " + takeSummary(), juce::dontSendNotification);
-    recButton.setToggleState (processor.isRecording(), juce::dontSendNotification);
-    recButton.setButtonText (processor.isRecording() ? "REC  *" : "REC");
+        takeInfo.setText (take.empty() ? "Press REC, play, then STOP. PLAY to hear it, then drag it into your DAW." : "Take: " + takeSummary(), juce::dontSendNotification);
+    const bool busy = processor.isRecording() || processor.isCountingIn();
+    recButton.setToggleState (busy, juce::dontSendNotification);
+    recButton.setButtonText (processor.isCountingIn() ? "COUNT " + juce::String (juce::jmax (1, processor.countInBeatsLeft())) : busy ? "REC  *" : "REC");
+    playButton.setToggleState (processor.isPlaying(), juce::dontSendNotification);
+    playButton.setButtonText (processor.isPlaying() ? "PLAYING" : "PLAY");
+    const bool sync = processor.apvts.getRawParameterValue ("syncTempo")->load() > 0.5f;
+    const bool fromDaw = sync && processor.hostTempoKnown();
+    tempoSlider.setEnabled (! fromDaw);
+    tempoInfo.setText ("Tempo " + juce::String (processor.currentTempo(), processor.currentTempo() == std::floor (processor.currentTempo()) ? 0 : 1) + " BPM"
+                           + (fromDaw ? "  (from your DAW)" : sync ? "  (no DAW tempo - using TEMPO)" : "  (TEMPO setting)"),
+                       juce::dontSendNotification);
 
     const bool split = processor.splitOn();
     for (int z = 0; z < SoulKeysProcessor::numZones; ++z)
@@ -1144,15 +1321,12 @@ void SoulKeysView::resized()
         t->setBounds (x, py + 52, 56, 24);
         x += 104;
     }
-    // Recorder
-    const int rx = 690;
-    recCaption.setBounds (rx, py + 24, 200, 14);
-    recButton.setBounds (rx, py + 42, 64, 28);
-    stopButton.setBounds (rx + 68, py + 42, 60, 28);
-    clearButton.setBounds (rx + 132, py + 42, 60, 28);
-    dragButton.setBounds (rx + 196, py + 42, 120, 28);
-    saveMidiButton.setBounds (rx + 320, py + 42, 120, 28);
-    takeInfo.setBounds (rx, py + 74, W - 24 - rx, 18);
+    // Suggestion style (right side of the Play panel)
+    styleCaption.setBounds (690, py + 24, 140, 14);
+    styleBox.setBounds (690, py + 42, 130, 26);
+    adventureCaption.setBounds (834, py + 24, 170, 14);
+    adventureSlider.setBounds (834, py + 42, 170, 26);
+    forgetButton.setBounds (1016, py + 42, 120, 26);
 
     // Voicing & MIDI panel
     const int vy = py + ph + 8, vh = 64;
@@ -1172,7 +1346,40 @@ void SoulKeysView::resized()
     midiHint.setBounds (920, vy + 8, W - 24 - 920, 52);
     midiHint.setFont (juce::FontOptions (10.5f));
 
-    keyboard.setBounds (12, vy + vh + 8, W - 24, H - (vy + vh + 8) - 8);
+    // Record panel
+    const int ry = vy + vh + 8, rh = 96;
+    panels.push_back ({ { 12, ry, W - 24, rh }, "RECORD WHAT YOU PLAY", false });
+    recButton.setBounds (22, ry + 30, 70, 28);
+    stopButton.setBounds (96, ry + 30, 56, 28);
+    playButton.setBounds (156, ry + 30, 72, 28);
+    clearButton.setBounds (232, ry + 30, 56, 28);
+    dragButton.setBounds (292, ry + 30, 98, 28);
+    saveMidiButton.setBounds (394, ry + 30, 98, 28);
+    int cx = 508;
+    metroCaption.setBounds (cx, ry + 12, 150, 14);
+    metroToggle.setBounds (cx, ry + 32, 56, 24);
+    metroVolSlider.setBounds (cx + 60, ry + 32, 76, 24);
+    cx += 146;
+    countInCaption.setBounds (cx, ry + 12, 70, 14);
+    countInToggle.setBounds (cx, ry + 32, 56, 24);
+    cx += 70;
+    quantizeCaption.setBounds (cx, ry + 12, 90, 14);
+    quantizeBox.setBounds (cx, ry + 31, 100, 26);
+    cx += 108;
+    strengthCaption.setBounds (cx, ry + 12, 76, 14);
+    strengthSlider.setBounds (cx, ry + 32, 72, 24);
+    cx += 80;
+    swingCaption.setBounds (cx, ry + 12, 70, 14);
+    swingSlider.setBounds (cx, ry + 32, 66, 24);
+    cx += 76;
+    syncCaption.setBounds (cx, ry + 12, 80, 14);
+    syncToggle.setBounds (cx, ry + 32, 56, 24);
+    tempoCaption.setBounds (cx + 80, ry + 12, 60, 14);
+    tempoSlider.setBounds (cx + 80, ry + 32, W - 24 - (cx + 80) - 6, 24);
+    takeInfo.setBounds (22, ry + 66, 600, 18);
+    tempoInfo.setBounds (W - 24 - 440, ry + 66, 430, 18);
+
+    keyboard.setBounds (12, ry + rh + 8, W - 24, H - (ry + rh + 8) - 8);
     keyboard.setKeyWidth ((float) (W - 24) / 36.0f);
 }
 
